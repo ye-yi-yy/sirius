@@ -56,7 +56,19 @@ def sync():
     if git("rev-parse", "origin/main") != os.environ["GITHUB_SHA"]:
         raise RuntimeError("Fork main moved. Retry from the new workflow revision.")
     if git("merge-base", "origin/main", main) != main:
-        tree = git("merge-tree", "--write-tree", "origin/main", main)
+        git("switch", "--detach", "origin/main")
+        merge = subprocess.run(["git", "merge", "--no-commit", "--no-ff", main])
+        if merge.returncode not in (0, 1) or git("rev-parse", "MERGE_HEAD") != main:
+            raise RuntimeError("Cannot merge upstream main")
+        # Keep the fork's own automation and exclude upstream workflow definitions.
+        paths = git("ls-files", "--", ".github/workflows/").splitlines()
+        workflows = {p for p in paths if Path(p).parent == Path(".github/workflows")
+                     and p.endswith((".yaml", ".yml"))}
+        git("restore", "--source=HEAD", "--staged", "--worktree", "--",
+            ".github/ducklake_daily.py", *sorted(workflows), ".github/workflows/ducklake-daily.yml")
+        if git("ls-files", "-u"):
+            raise RuntimeError("Review unresolved fork changes")
+        tree = git("write-tree")
         merged = git("commit-tree", tree, "-p", "origin/main", "-p", main,
                      "-m", f"Sync upstream main at {main[:12]} [skip ci]")
         push([f"{merged}:refs/heads/main"])
