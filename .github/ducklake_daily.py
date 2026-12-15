@@ -1,0 +1,256 @@
+"""Run from the fork's trusted workflow revision, outside the source checkout."""
+import concurrent.futures
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+FORK = "ye-yi-yy/sirius"
+UPSTREAM = "sirius-db/sirius"
+PRS = (2328, 2425, 2428)
+BRANCHES = [f"feat-ducklake-integration-phase{i}" for i in range(1, 4)]
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def report(message):
+    print(message, flush=True)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+        print(message, file=output)
+
+
+def output(key, value):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+        print(f"{key}={value}", file=stream)
+
+
+def prepare():
+    git("init", "-q", "src")
+    os.chdir("src")
+    git("config", "user.name", "github-actions[bot]")
+    git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+    git("config", "merge.conflictStyle", "diff3")
+    git("config", "advice.detachedHead", "false")
+    git("remote", "add", "origin", f"https://github.com/{FORK}.git")
+    git("fetch", "--no-tags", "origin", "main", *BRANCHES)
+    git("fetch", "--no-tags", f"https://github.com/{UPSTREAM}.git", "main")
+    return [git("rev-parse", "FETCH_HEAD")] + [
+        git("rev-parse", "origin/" + name) for name in BRANCHES
+    ]
+
+
+def sync():
+    git("init", "-q", "sync")
+    os.chdir("sync")
+    git("remote", "add", "origin", f"https://github.com/{FORK}.git")
+    git("fetch", "--no-tags", "origin", "main")
+    git("fetch", "--no-tags", f"https://github.com/{UPSTREAM}.git", "main")
+    main = git("rev-parse", "FETCH_HEAD")
+    if git("rev-parse", "origin/main") != os.environ["GITHUB_SHA"]:
+        raise RuntimeError("Fork main moved. Retry from the new workflow revision.")
+    if git("merge-base", "origin/main", main) != main:
+        tree = git("merge-tree", "--write-tree", "origin/main", main)
+        merged = git("commit-tree", tree, "-p", "origin/main", "-p", main,
+                     "-m", f"Sync upstream main at {main[:12]} [skip ci]")
+        push([f"{merged}:refs/heads/main"])
+    report(f"Fork main includes upstream `{main[:12]}`.")
+
+
+def inspect():
+    need = False
+    active = True
+    heads = []
+    for number, branch in zip(PRS, BRANCHES):
+        for _ in range(6):
+            pr = json.loads(subprocess.check_output(
+                ["gh", "api", f"repos/{UPSTREAM}/pulls/{number}"]))
+            if pr["state"] != "open" or pr["mergeable"] is not None:
+                break
+            time.sleep(5)
+        head = pr["head"]
+        if pr["state"] != "open":
+            active = False
+            report(f"#{number} closed")
+            continue
+        if (head["repo"]["full_name"], head["ref"], pr["base"]["ref"]) != (FORK, branch, "main"):
+            raise RuntimeError(f"#{number} changed source or target")
+        if pr["mergeable"] is None:
+            raise RuntimeError(f"#{number} mergeability unknown")
+        status = "mergeable" if pr["mergeable"] else "conflict"
+        need |= not pr["mergeable"]
+        report(f"[#{number}]({pr['html_url']}) `{head['sha'][:12]}` — {status}")
+        heads.append(head["sha"])
+    if not active:
+        if need:
+            raise RuntimeError("Stack changed. Review remaining open PRs.")
+        return
+    refs = prepare()
+    if refs[1:] != heads:
+        raise RuntimeError("PR heads changed during inspection")
+    for parent, child in zip(heads, heads[1:]):
+        git("merge-base", "--is-ancestor", parent, child)
+    for head in heads:
+        result = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", refs[0], head], stdout=subprocess.DEVNULL)
+        if result.returncode not in (0, 1):
+            raise RuntimeError("Merge simulation failed")
+        need |= result.returncode == 1
+    report("Phase ancestry verified.")
+    output("refs", " ".join(refs))
+    output("repair", "yes" if need else "no")
+
+
+def combine(match):
+    left, base, right = match.groups()
+    if left == right or right == base:
+        return left
+    if left == base:
+        return right
+    # Preserve independent test registrations and projection checks across refactors.
+    if not base and left.startswith("if(CMAKE_GENERATOR ") and left.rstrip().endswith("endif()") and right.startswith("set_property(") and "SIRIUS_TEST_DUCKLAKE_PATH" in right:
+        return left + right
+    if right.startswith("    bool const same_mapped_projection =") and base.startswith("    if (!_slices.empty()"):
+        offset = right.find("    if (!_slices.empty()")
+        condition = right[offset:].replace(" && !same_mapped_projection", "")
+        if offset > 0 and condition.split() == base.split() and left.count("!same_virtual_projection)") == 1:
+            return right[:offset] + left.replace("!same_virtual_projection)", "!same_virtual_projection &&\n          !same_mapped_projection)")
+    if not base.strip():
+        lines = (left + right).splitlines(keepends=True)
+        if all(line.startswith("#include ") for line in lines):
+            return "".join(dict.fromkeys(lines))
+        if all(re.fullmatch(r"\s*[\w./-]+\.(cpp|cu|cc|hpp)\s*", line) for line in lines):
+            return "".join(dict.fromkeys(lines))
+        raise ValueError("competing insertions")
+    # Compose disjoint edits only. Keep punctuation, operators and literals intact.
+    token = r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\w+|\s+|[^\w\s]+'
+    original = re.findall(token, base)
+    edits = set()
+    for side in (left, right):
+        updated = re.findall(token, side)
+        matcher = difflib.SequenceMatcher(None, original, updated, autojunk=False)
+        for tag, i, j, a, b in matcher.get_opcodes():
+            if tag != "equal":
+                edits.add((i, j, tuple(updated[a:b])))
+    limit = len(original) + 1
+    for start, end, replacement in sorted(edits, reverse=True):
+        if end >= limit:
+            raise ValueError("overlapping edits")
+        original[start:end] = replacement
+        limit = start
+    return "".join(original)
+
+
+def resolve():
+    files = git("diff", "--name-only", "--diff-filter=U", "-z").rstrip("\0").split("\0")
+    marker = re.compile(r"^<<<<<<< [^\n]*\n(.*?)^\|{7} [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n", re.M | re.S)
+    for name in files:
+        report(f"Resolving `{name}`")
+        path = Path(name)
+        if path.is_symlink() or path.suffix not in {".cpp", ".hpp", ".h", ".cu", ".cuh", ".cmake", ".txt", ".md"}:
+            raise RuntimeError(f"Review conflict in {name}")
+        result, count = marker.subn(combine, path.read_text())
+        if not count or re.search(r"^(<<<<<<<|=======|>>>>>>>|\|{7})", result, re.M):
+            raise RuntimeError(f"Unresolved conflict in {name}")
+        path.write_text(result)
+        git("add", "--", name)
+
+
+def replay(refs):
+    parent = refs[0]
+    tips = []
+    for i, head in enumerate(refs[1:]):
+        old = refs[i] if i else git("merge-base", parent, head)
+        if git("rev-list", "--merges", f"{old}..{head}"):
+            raise RuntimeError("Review unexpected merge commits before replay")
+        git("switch", "--detach", head)
+        command = ["git", "rebase", "--committer-date-is-author-date", "--onto", parent, old]
+        while subprocess.run(command).returncode:
+            if not git("diff", "--name-only", "--diff-filter=U"):
+                raise RuntimeError("Rebase failed outside conflict resolution")
+            resolve()
+            command = ["git", "-c", "core.editor=true", "rebase", "--continue"]
+        tip = git("rev-parse", "HEAD")
+        git("merge-base", "--is-ancestor", parent, tip)
+        git("diff", "--check", parent, tip)
+        if git("rev-list", "--count", f"{old}..{head}") != git("rev-list", "--count", f"{parent}..{tip}"):
+            raise RuntimeError("Unexpected change to phase commit count")
+        tips.append(tip)
+        parent = tip
+    return tips
+
+
+def compile_phase(base, tip):
+    git("switch", "--detach", tip)
+    git("submodule", "sync")
+    git("submodule", "update", "--init", "--depth=1", "--jobs=5", "duckdb", "substrait",
+        "cucascade", "sirius-duckdb/duckdb", "sirius-duckdb/extension-ci-tools")
+    subprocess.run(["pixi", "run", "--locked", "cmake", "--preset", "release", "-B", "build/release",
+                    "-DSIRIUS_DUCKDB_SOURCE_DIR=" + str(Path("duckdb").resolve()),
+                    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"], check=True)
+    subprocess.run(["pixi", "run", "--locked", "ninja", "-C", "build/release",
+                    "-j2", "cargo-build_sirius_engine", "sirius_nixl_build"], check=True)
+    subprocess.run(["pixi", "run", "--locked", "python", str(Path(__file__).resolve()),
+                    "objects", base], check=True)
+
+
+def objects(base):
+    files = {Path(f).resolve() for f in git("diff", "--name-only", "--diff-filter=ACMRT", base, "HEAD").splitlines()
+             if f.endswith((".cpp", ".cu", ".cc", ".c"))}
+    commands = json.loads(Path("build/release/compile_commands.json").read_text())
+    entries = [e for e in commands if Path(e["file"]).resolve() in files]
+    if not files or files != {Path(e["file"]).resolve() for e in entries}:
+        raise RuntimeError("Missing compilation commands")
+    def compile_one(entry):
+        args = shlex.split(entry["command"])
+        index = args.index("-o")
+        args[index + 1] = "/dev/null"
+        args.insert(index, "-O0")
+        subprocess.run(args, cwd=entry["directory"], check=True)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(compile_one, entries))
+    report(f"Compiled {len(entries)} targets at `{git('rev-parse', '--short', 'HEAD')}`.")
+
+
+def push(args):
+    env = os.environ.copy()
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "credential.helper"
+    env["GIT_CONFIG_VALUE_0"] = "!gh auth git-credential"
+    subprocess.run(["git", "push", "--atomic", "origin", *args], check=True, env=env)
+
+
+def main(mode):
+    if mode == "sync":
+        sync()
+    elif mode == "inspect":
+        inspect()
+    elif mode == "objects":
+        objects(sys.argv[2])
+    elif mode in ("build", "publish"):
+        refs = prepare()
+        if refs != os.environ["REFS"].split():
+            raise RuntimeError("Upstream or phase heads moved")
+        tips = replay(refs)
+        if mode == "build":
+            for base, tip in zip([refs[0]] + tips, tips):
+                compile_phase(base, tip)
+            output("tips", " ".join(tips))
+        else:
+            if tips != os.environ["TIPS"].split():
+                raise RuntimeError("Replayed commits differ from compiled commits")
+            args = []
+            for name, old, new in zip(BRANCHES, refs[1:], tips):
+                ref = f"refs/heads/{name}"
+                args.extend([f"--force-with-lease={ref}:{old}", f"{new}:{ref}"])
+            push(args)
+            report("Published all three compiled phases atomically.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

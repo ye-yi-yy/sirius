@@ -4,59 +4,97 @@ on:
   schedule:
     - cron: '0 1 * * *' # 09:00 Asia/Shanghai
   workflow_dispatch:
+    inputs:
+      verify:
+        description: Rehearse all three builds without publishing PR branches
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
-  pull-requests: read
+concurrency:
+  group: ducklake-daily
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GIT_AUTHOR_NAME: github-actions[bot]
+  GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  GIT_COMMITTER_NAME: github-actions[bot]
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
 jobs:
-  check:
-    if: github.repository == 'ye-yi-yy/sirius'
+  sync:
+    if: github.repository == 'ye-yi-yy/sirius' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Check upstream PRs and phase ancestry
+      - &load
+        name: Load automation from the triggering commit
+        run: |
+          curl --fail --silent --show-error --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/ducklake_daily.py" -o daily.py
+      - name: Merge upstream main into fork main
+        env:
+          GH_TOKEN: ${{ secrets.DUCKLAKE_PUSH_TOKEN || github.token }}
+        run: python3 daily.py sync
+
+  check:
+    needs: sync
+    if: always() && !cancelled() && github.repository == 'ye-yi-yy/sirius' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      repair: ${{ steps.inspect.outputs.repair }}
+      refs: ${{ steps.inspect.outputs.refs }}
+    steps:
+      - *load
+      - id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: python
+        run: python3 daily.py inspect
+
+  build:
+    needs: check
+    if: always() && !cancelled() && needs.check.result == 'success' && needs.check.outputs.refs != '' && (needs.check.outputs.repair == 'yes' || inputs.verify)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      tips: ${{ steps.build.outputs.tips }}
+    steps:
+      - *load
+      - name: Install pinned Pixi
         run: |
-          import json
-          import os
-          import subprocess
-          import time
+          curl -fsSL --retry 3 https://github.com/prefix-dev/pixi/releases/download/v0.84.2/pixi-x86_64-unknown-linux-musl.tar.gz -o pixi.tar.gz
+          echo '6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae  pixi.tar.gz' | sha256sum -c -
+          tar xzf pixi.tar.gz -C "$RUNNER_TEMP" pixi
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - id: build
+        name: Rebase and compile phase 1, phase 2, phase 3
+        env:
+          REFS: ${{ needs.check.outputs.refs }}
+          CONDA_OVERRIDE_CUDA: '13.5'
+          CARGO_BUILD_JOBS: '2'
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: python3 daily.py build
 
-          def fetch(path):
-              raw = subprocess.check_output(["gh", "api", "repos/sirius-db/sirius/" + path])
-              return json.loads(raw)
-
-          errors = []
-          previous = None
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
-              for number in (2328, 2425, 2428):
-                  for attempt in range(6):
-                      pr = fetch(f"pulls/{number}")
-                      if pr["state"] != "open" or pr["mergeable"] is not None:
-                          break
-                      time.sleep(5)
-                  head = pr["head"]["sha"]
-                  status = pr["state"]
-                  if status == "open":
-                      status = {True: "mergeable", False: "conflict", None: "unknown"}[pr["mergeable"]]
-                      if status != "mergeable":
-                          errors.append(f"#{number} against {pr['base']['ref']} - {status}")
-                      if previous:
-                          parent, sha = previous
-                          comparison = fetch(f"compare/{sha}...{head}?per_page=1")
-                          if comparison["behind_by"]:
-                              errors.append(f"#{number} is missing commits from #{parent}")
-                          else:
-                              print(f"- #{number} includes #{parent}", file=report)
-                  elif pr["merged"]:
-                      status = "merged"
-                  previous = (number, head) if pr["state"] == "open" else None
-                  print(f"- [#{number}]({pr['html_url']}) `{head[:8]}` — {status}", file=report)
-              for error in errors:
-                  print(f"::error::{error}")
-                  print(f"- **{error}**", file=report)
-          if errors:
-              raise SystemExit(1)
+  publish:
+    needs: [check, build]
+    if: always() && !cancelled() && needs.check.result == 'success' && needs.build.result == 'success' && needs.check.outputs.repair == 'yes' && !inputs.verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - *load
+      - name: Reproduce exact tested SHAs and push with three explicit leases
+        env:
+          REFS: ${{ needs.check.outputs.refs }}
+          TIPS: ${{ needs.build.outputs.tips }}
+          GH_TOKEN: ${{ secrets.DUCKLAKE_PUSH_TOKEN || github.token }}
+        run: python3 daily.py publish
