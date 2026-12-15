@@ -64,8 +64,11 @@ def sync():
         paths = git("ls-files", "--", ".github/workflows/").splitlines()
         workflows = {p for p in paths if Path(p).parent == Path(".github/workflows")
                      and p.endswith((".yaml", ".yml"))}
-        git("restore", "--source=HEAD", "--staged", "--worktree", "--",
-            ".github/ducklake_daily.py", *sorted(workflows), ".github/workflows/ducklake-daily.yml")
+        keep = ".github/workflows/ducklake-daily.yml"
+        workflows.discard(keep)
+        if workflows:
+            git("--literal-pathspecs", "rm", "--cached", "-f", "--", *sorted(workflows))
+        git("restore", "--source=HEAD", "--staged", "--", ".github/ducklake_daily.py", keep)
         if git("ls-files", "-u"):
             raise RuntimeError("Review unresolved fork changes")
         tree = git("write-tree")
