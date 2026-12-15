@@ -1,0 +1,62 @@
+name: DuckLake PR conflict check
+
+on:
+  schedule:
+    - cron: '0 1 * * *' # 09:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    if: github.repository == 'ye-yi-yy/sirius'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check upstream PRs and phase ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import time
+
+          def fetch(path):
+              raw = subprocess.check_output(["gh", "api", "repos/sirius-db/sirius/" + path])
+              return json.loads(raw)
+
+          errors = []
+          previous = None
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              for number in (2328, 2425, 2428):
+                  for attempt in range(6):
+                      pr = fetch(f"pulls/{number}")
+                      if pr["state"] != "open" or pr["mergeable"] is not None:
+                          break
+                      time.sleep(5)
+                  head = pr["head"]["sha"]
+                  status = pr["state"]
+                  if status == "open":
+                      status = {True: "mergeable", False: "conflict", None: "unknown"}[pr["mergeable"]]
+                      if status != "mergeable":
+                          errors.append(f"#{number} against {pr['base']['ref']} - {status}")
+                      if previous:
+                          parent, sha = previous
+                          comparison = fetch(f"compare/{sha}...{head}?per_page=1")
+                          if comparison["behind_by"]:
+                              errors.append(f"#{number} is missing commits from #{parent}")
+                          else:
+                              print(f"- #{number} includes #{parent}", file=report)
+                  elif pr["merged"]:
+                      status = "merged"
+                  previous = (number, head) if pr["state"] == "open" else None
+                  print(f"- [#{number}]({pr['html_url']}) `{head[:8]}` — {status}", file=report)
+              for error in errors:
+                  print(f"::error::{error}")
+                  print(f"- **{error}**", file=report)
+          if errors:
+              raise SystemExit(1)
