@@ -121,12 +121,57 @@ def inspect():
     output("repair", "yes" if need else "no")
 
 
-def combine(match):
+def merge_registry(left, base, right):
+    # Preserve a new upstream factory when both sides add a registry entry.
+    declaration = r"std::array<connector, (\d+)> const entries\{make_seq_scan_connector\(\),\n"
+    before = re.fullmatch(declaration, base)
+    upstream = re.search(declaration + r"\Z", left)
+    phase = re.fullmatch(declaration, right)
+    if before and upstream and phase and int(phase[1]) == int(before[1]) + 1:
+        size = int(upstream[1]) + 1
+        return left[:upstream.start(1)] + str(size) + left[upstream.end(1):]
+
+    # Append DuckLake after the other factories, preserving their order.
+    last = "sirius::ducklake::scan_connector()"
+    if base.endswith("};\n") and left.endswith("};\n") and last not in left:
+        prefix = base.removesuffix("};\n") + ",\n"
+        if left.startswith(prefix) and right.startswith(prefix):
+            addition = right.removeprefix(prefix)
+            if addition.strip() == last + "};":
+                return left.removesuffix("};\n") + ",\n" + addition
+    return None
+
+
+def test_names(text):
+    # Only join complete, independently named Catch2 cases.
+    blocks = re.split(r"(?=^TEST_CASE\()", text.strip(), flags=re.M)
+    names = set()
+    for block in filter(None, blocks):
+        case = re.fullmatch(r'TEST_CASE\("([^"]+)"[^{}]*\n\{\n.*?\n\}\s*', block, re.S)
+        if not case or case[1] in names or block.count("{") != block.count("}"):
+            return set()
+        names.add(case[1])
+    return names
+
+
+def combine(match, name):
     left, base, right = match.groups()
     if left == right or right == base:
         return left
     if left == base:
         return right
+    if name == "src/planner/connector_registry.cpp":
+        merged = merge_registry(left, base, right)
+        if merged is not None:
+            return merged
+    if name == "test/cpp/scan/test_scan_contracts.cpp":
+        label = r"Scan registry verifies all \w+ catalog functions"
+        if re.sub(label, "Scan registry verifies core catalog functions", left) == right:
+            return right
+    if not base and name.startswith("test/cpp/"):
+        first, second = test_names(left), test_names(right)
+        if first and second and first.isdisjoint(second):
+            return left.rstrip() + "\n\n" + right
     # Preserve independent test registrations and projection checks across refactors.
     if not base and left.startswith("if(CMAKE_GENERATOR ") and left.rstrip().endswith("endif()") and right.startswith("set_property(") and "SIRIUS_TEST_DUCKLAKE_PATH" in right:
         return left + right
@@ -138,7 +183,7 @@ def combine(match):
     if not base.strip():
         lines = (left + right).splitlines(keepends=True)
         if all(line.startswith("#include ") for line in lines):
-            return "".join(dict.fromkeys(lines))
+            return "".join(sorted(set(lines)))
         if all(re.fullmatch(r"\s*[\w./-]+\.(cpp|cu|cc|hpp)\s*", line) for line in lines):
             return "".join(dict.fromkeys(lines))
         raise ValueError("competing insertions")
@@ -169,7 +214,11 @@ def resolve():
         path = Path(name)
         if path.is_symlink() or path.suffix not in {".cpp", ".hpp", ".h", ".cu", ".cuh", ".cmake", ".txt", ".md"}:
             raise RuntimeError(f"Review conflict in {name}")
-        result, count = marker.subn(combine, path.read_text())
+        try:
+            result, count = marker.subn(lambda match: combine(match, name), path.read_text())
+        except ValueError as error:
+            report(f"Manual resolution required in `{name}` — {error}")
+            raise
         if not count or re.search(r"^(<<<<<<<|=======|>>>>>>>|\|{7})", result, re.M):
             raise RuntimeError(f"Unresolved conflict in {name}")
         path.write_text(result)
