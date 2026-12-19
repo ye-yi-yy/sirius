@@ -1,6 +1,7 @@
 """Run from the fork's trusted workflow revision, outside the source checkout."""
 import concurrent.futures
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -154,8 +155,86 @@ def test_names(text):
     return names
 
 
+# Keep the reviewed changes to a shared interface and its callers together.
+# Fingerprint the original file transitions (paths, modes and full blob IDs),
+# independent of commit dates, messages and unrelated files in the same PR.
+BRIDGE = "src/ducklake/binding_bridge.cpp"
+READER_TEST = "test/cpp/scan/test_parquet_delete_reader.cpp"
+DELETE_API = (
+    BRIDGE, READER_TEST, "src/ducklake/parquet_unit_ingestible.cpp",
+    "src/op/scan/iceberg_metadata_reader.cpp", "src/op/scan/parquet_delete_reader.cpp",
+    "src/op/scan/parquet_delete_reader.hpp", "test/cpp/io/s3/test_sirius_httpfs.cpp",
+)
+
+
+def transitions(commit, paths):
+    raw = git("diff-tree", "--no-renames", "--no-abbrev", "--raw", "-r",
+              commit + "^", commit, "--", *paths)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# Original transitions -> reviewed rebased commit. No network lookup or
+# dependence on force-pushed old tips. A missing reference disables reuse.
+REVIEWED = (
+    (DELETE_API, "e90e24bb91bb03236eb41031667561b55ec50cedb5e9c8debeabbad6542745e9", "7e1640111450b8c8284d8b37b668e50002c53503"),
+    ((BRIDGE, READER_TEST), "3cb813bb6387b011010681f8c32b4509d62893e3e094358c9a36836a7145227d", "fbd72e3900429b566b1fccded16602c8216a72b8"),
+    ((BRIDGE, READER_TEST), "a72696a19315bd65aa637b15b9a4f083d742699b7e478e274a85f7486f01d3ef", "5b232bbb9d750442c902d0b61fe0f96e845e5794"),
+)
+
+
+def reuse_reviewed(files):
+    for paths, expected, reviewed in REVIEWED:
+        if not files.intersection(paths) or transitions("REBASE_HEAD", paths) != expected:
+            continue
+        if subprocess.run(["git", "cat-file", "-e", reviewed + "^{commit}"],
+                          stderr=subprocess.DEVNULL).returncode:
+            continue
+        # Reapply the reviewed delta to the new parent. A new overlap must
+        # stop the job, even if the corresponding file originally merged cleanly.
+        patch = subprocess.check_output(["git", "diff", "--binary", "--full-index",
+                                         "--no-renames", reviewed + "^", reviewed, "--", *paths])
+        git("restore", "--source=HEAD", "--staged", "--worktree", "--", *paths)
+        subprocess.run(["git", "apply", "--3way", "--index", "-"], input=patch, check=True)
+        report(f"Reapplied reviewed Parquet callback changes from `{reviewed[:12]}`.")
+        return files.difference(paths)
+    return files
+
+
+OLD_RESOURCE = "rmm::device_async_resource_ref"
+NEW_RESOURCE = "::cuda::mr::device_resource_ref"
+
+
+def resource_migration(match, name):
+    left, base, right = match.groups()
+    return (name.startswith("src/") and name.endswith((".hpp", ".cpp", ".cu", ".cuh"))
+            and OLD_RESOURCE in base and left == base.replace(OLD_RESOURCE, NEW_RESOURCE)
+            and OLD_RESOURCE in right)
+
+
+def extend_consumer(left, base, right):
+    # Transfer a trailing row-group argument across a changed capture list,
+    # leading offset parameter or surrounding factory setup. The entire
+    # upstream edit must be just that parameter, with one unambiguous target.
+    pattern = r"\]\((?:uint64_t(?: offset)?, )?(?:duckdb::)?DataChunk& chunk\) \{"
+    original = re.findall(pattern, base)
+    targets = re.findall(pattern, right)
+    if len(original) != 1 or len(targets) != 1:
+        return None
+    for suffix in (", uint64_t", ", uint64_t row_group"):
+        updated = original[0].replace(") {", suffix + ") {")
+        if base.replace(original[0], updated) == left:
+            return right.replace(targets[0], targets[0].replace(") {", suffix + ") {"))
+    return None
+
+
 def combine(match, name):
     left, base, right = match.groups()
+    if name in DELETE_API:
+        combined = extend_consumer(left, base, right)
+        if combined is not None:
+            return combined
+    if resource_migration(match, name):
+        return right.replace(OLD_RESOURCE, NEW_RESOURCE)
     if left == right or right == base:
         return left
     if left == base:
@@ -209,13 +288,18 @@ def combine(match, name):
 def resolve():
     files = git("diff", "--name-only", "--diff-filter=U", "-z").rstrip("\0").split("\0")
     marker = re.compile(r"^<<<<<<< [^\n]*\n(.*?)^\|{7} [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n", re.M | re.S)
-    for name in files:
+    for name in sorted(reuse_reviewed(set(files))):
         report(f"Resolving `{name}`")
         path = Path(name)
         if path.is_symlink() or path.suffix not in {".cpp", ".hpp", ".h", ".cu", ".cuh", ".cmake", ".txt", ".md"}:
             raise RuntimeError(f"Review conflict in {name}")
         try:
-            result, count = marker.subn(lambda match: combine(match, name), path.read_text())
+            source = path.read_text()
+            result, count = marker.subn(lambda match: combine(match, name), source)
+            # Also migrate signatures newly added outside the conflict.
+            if (any(resource_migration(m, name) for m in marker.finditer(source))
+                    and OLD_RESOURCE not in git("show", "HEAD:" + name)):
+                result = result.replace(OLD_RESOURCE, NEW_RESOURCE)
         except ValueError as error:
             report(f"Manual resolution required in `{name}` — {error}")
             raise
