@@ -309,6 +309,56 @@ def resolve():
         git("add", "--", name)
 
 
+def require_clean(tip):
+    if git("rev-parse", "HEAD") != tip or git("status", "--porcelain", "--untracked-files=no"):
+        raise RuntimeError(f"Tracked files or HEAD changed while checking {tip}")
+
+
+def format_phase(base, tip):
+    # Reproduce formatting in both jobs without running PR hooks in the writer.
+    require_clean(tip)
+    paths = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=ACMRT", "-z", base, tip], text=True
+    ).split("\0")
+    files = [p for p in paths if p.endswith((".cpp", ".cc", ".cxx", ".cu", ".c", ".h",
+                                            ".hpp", ".hxx", ".cuh", ".inl"))
+             and not p.startswith(("experimental/", "src/include/third_party/"))]
+    if not files:
+        return tip
+    if any(Path(p).is_symlink() or not Path(p).is_file() for p in files):
+        raise RuntimeError("Cannot format a non-regular path")
+    formatter = os.environ["DUCKLAKE_CLANG_FORMAT"]
+    env = os.environ.copy()
+    env.pop("GH_TOKEN", None)
+    subprocess.run([formatter, "-fallback-style=none", "-style=file", "-i", "--", *files],
+                   check=True, env=env)
+    if not git("diff", "--name-only"):
+        return tip
+    git("--literal-pathspecs", "add", "--", *files)
+    git("diff", "--cached", "--check")
+    # Amend only the phase tip, preserving author and deterministic commit time.
+    env = dict(os.environ, GIT_COMMITTER_DATE=git("show", "-s", "--format=%aI", tip))
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "commit", "--amend",
+                    "--no-edit", "--no-gpg-sign"], env=env, check=True)
+    new = git("rev-parse", "HEAD")
+    require_clean(new)
+    report(f"Formatted {git('diff', '--shortstat', tip, new)} at `{new[:12]}`.")
+    return new
+
+
+def lint_phase(tip):
+    require_clean(tip)
+    if git("rev-parse", "HEAD:duckdb") != git("rev-parse", "HEAD:sirius-duckdb/duckdb"):
+        raise RuntimeError("DuckDB source revisions differ")
+    for test in ("duckdb_revision", "static_cudf_version", "rust_third_party"):
+        subprocess.run(["pixi", "run", "--locked", "cmake", "-P", f"test/cmake/{test}/test.cmake"], check=True)
+    subprocess.run(["pixi", "run", "--locked", "bash", "test/performance/test_sweep_threads.sh"], check=True)
+    subprocess.run(["pixi", "run", "--locked", "pre-commit", "run",
+                    "--show-diff-on-failure", "--all-files"], check=True)
+    require_clean(tip)
+    report(f"Lint passed at `{tip[:12]}`.")
+
+
 def replay(refs):
     parent = refs[0]
     tips = []
@@ -317,7 +367,7 @@ def replay(refs):
         if git("rev-list", "--merges", f"{old}..{head}"):
             raise RuntimeError("Review unexpected merge commits before replay")
         git("switch", "--detach", head)
-        command = ["git", "rebase", "--committer-date-is-author-date", "--onto", parent, old]
+        command = ["git", "rebase", "--no-update-refs", "--committer-date-is-author-date", "--onto", parent, old]
         while subprocess.run(command).returncode:
             if not git("diff", "--name-only", "--diff-filter=U"):
                 raise RuntimeError("Rebase failed outside conflict resolution")
@@ -325,9 +375,12 @@ def replay(refs):
             command = ["git", "-c", "core.editor=true", "rebase", "--continue"]
         tip = git("rev-parse", "HEAD")
         git("merge-base", "--is-ancestor", parent, tip)
-        git("diff", "--check", parent, tip)
         if git("rev-list", "--count", f"{old}..{head}") != git("rev-list", "--count", f"{parent}..{tip}"):
             raise RuntimeError("Unexpected change to phase commit count")
+        if tip == parent:
+            raise RuntimeError("Refusing to amend the phase parent")
+        tip = format_phase(parent, tip)
+        git("diff", "--check", parent, tip)
         tips.append(tip)
         parent = tip
     return tips
@@ -335,6 +388,7 @@ def replay(refs):
 
 def compile_phase(base, tip):
     git("switch", "--detach", tip)
+    lint_phase(tip)
     git("submodule", "sync")
     git("submodule", "update", "--init", "--depth=1", "--jobs=5", "duckdb", "substrait",
         "cucascade", "sirius-duckdb/duckdb", "sirius-duckdb/extension-ci-tools")
@@ -345,6 +399,7 @@ def compile_phase(base, tip):
                     "-j2", "cargo-build_sirius_engine", "sirius_nixl_build"], check=True)
     subprocess.run(["pixi", "run", "--locked", "python", str(Path(__file__).resolve()),
                     "objects", base], check=True)
+    require_clean(tip)
 
 
 def objects(base):
@@ -380,10 +435,15 @@ def main(mode):
         inspect()
     elif mode == "objects":
         objects(sys.argv[2])
-    elif mode in ("build", "publish"):
+    elif mode in ("lint", "build", "publish"):
         refs = prepare()
         if refs != os.environ["REFS"].split():
             raise RuntimeError("Upstream or phase heads moved")
+        if mode == "lint":
+            for tip in refs[1:]:
+                git("switch", "--detach", tip)
+                lint_phase(tip)
+            return
         tips = replay(refs)
         if mode == "build":
             for base, tip in zip([refs[0]] + tips, tips):
@@ -397,7 +457,7 @@ def main(mode):
                 ref = f"refs/heads/{name}"
                 args.extend([f"--force-with-lease={ref}:{old}", f"{new}:{ref}"])
             push(args)
-            report("Published all three compiled phases atomically.")
+            report("Published all three linted and compiled phases atomically.")
 
 
 if __name__ == "__main__":

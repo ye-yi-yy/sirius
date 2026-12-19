@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       verify:
-        description: Rehearse all three builds without publishing PR branches
+        description: Rehearse formatting, lint and all three builds without publishing PR branches
         type: boolean
         default: false
 
@@ -59,7 +59,7 @@ jobs:
 
   build:
     needs: check
-    if: always() && !cancelled() && needs.check.result == 'success' && needs.check.outputs.refs != '' && (needs.check.outputs.repair == 'yes' || inputs.verify)
+    if: always() && !cancelled() && needs.check.result == 'success' && needs.check.outputs.refs != ''
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -74,14 +74,27 @@ jobs:
           echo '6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae  pixi.tar.gz' | sha256sum -c -
           tar xzf pixi.tar.gz -C "$RUNNER_TEMP" pixi
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - &formatter
+        if: needs.check.outputs.repair == 'yes' || inputs.verify
+        name: Install verified clang-format matching the pre-commit pin
+        run: |
+          url='https://files.pythonhosted.org/packages/b3/95/e5011f1d6566a78570f7fbeece871edb75bf29bdf212729f2cada226c9ff/clang_format-20.1.4-py2.py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl'
+          curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/clang-format.whl"
+          echo "29e4391cd0a4721178d45fb41404b79b8e39119eedfa574915d7568eb6ea5658  $RUNNER_TEMP/clang-format.whl" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/clang-format.whl" "$RUNNER_TEMP/formatter"
+          formatter="$RUNNER_TEMP/formatter/clang_format/data/bin/clang-format"
+          chmod +x "$formatter"
+          "$formatter" --version
+          echo "DUCKLAKE_CLANG_FORMAT=$formatter" >> "$GITHUB_ENV"
       - id: build
-        name: Rebase and compile phase 1, phase 2, phase 3
+        name: Lint all phases, format and compile on rebase
         env:
           REFS: ${{ needs.check.outputs.refs }}
+          MODE: ${{ (needs.check.outputs.repair == 'yes' || inputs.verify) && 'build' || 'lint' }}
           CONDA_OVERRIDE_CUDA: '13.5'
           CARGO_BUILD_JOBS: '2'
           CMAKE_BUILD_PARALLEL_LEVEL: '2'
-        run: python3 daily.py build
+        run: python3 daily.py "$MODE"
 
   publish:
     needs: [check, build]
@@ -92,7 +105,8 @@ jobs:
       contents: write
     steps:
       - *load
-      - name: Reproduce exact tested SHAs and push with three explicit leases
+      - *formatter
+      - name: Reproduce exact formatted and tested SHAs and push with three explicit leases
         env:
           REFS: ${{ needs.check.outputs.refs }}
           TIPS: ${{ needs.build.outputs.tips }}
